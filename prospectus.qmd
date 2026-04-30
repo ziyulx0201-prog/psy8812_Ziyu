@@ -1,0 +1,828 @@
+---
+title: "Mediation effect of internalized weight stigma on the relationship between experienced weight stigma and psychological quality of life."
+author: Ziyu Li
+Student Number: yc573381
+---
+The dataset for this proposed project is drawn from [Austen & Griffiths (2022)](https://www.sciencedirect.com/science/article/pii/S1740144521001303). The original authors kindly made their raw data and foundational analytic syntax publicly accessible on the [Open Science Framework (OSF)](https://osf.io/tb25g/overview). 
+
+```{r}
+# ----------------------------
+# 0. Load packages and data
+# ----------------------------
+
+library(tidyverse)
+library(here)
+library(lavaan)
+library(modelsummary)
+library(gt)
+library(mediation)
+library(forcats)
+
+# Create folders used in this project
+dir.create("data", showWarnings = FALSE, recursive = TRUE)
+dir.create("figures", showWarnings = FALSE, recursive = TRUE)
+
+# Create data path
+austen_data_path <- here("data", "Final_merged_clean.csv")
+
+# Download OSF dataset
+download.file(
+  url = "https://osf.io/download/mc9tj/",
+  destfile = austen_data_path,
+  mode = "wb"
+)
+
+# Read the dataset
+dat <- readr::read_csv(austen_data_path)
+
+# Check
+glimpse(dat)
+```
+
+
+```{r}
+
+# ----------------------------
+# 1. Rename variables
+# ----------------------------
+
+# Important:
+# In the OSF dataset, T2/T3/T4 correspond to the three weight-stigma waves.
+# Here I recode them as Wave 1, Wave 2, and Wave 3 for the mediation analysis.
+
+raw_vars <- c(
+  "EDS_bodyweight_MEAN_T2", "EDS_bodyweight_MEAN_T3", "EDS_bodyweight_MEAN_T4",
+  "WBIS_M_MEAN_T2", "WBIS_M_MEAN_T3", "WBIS_M_MEAN_T4",
+  "AQoL_MSD_TOTAL_T2", "AQoL_MSD_TOTAL_T3", "AQoL_MSD_TOTAL_T4",
+  "BMI_T2", "BMI_T3", "BMI_T4",
+  "Age_T2",
+  "SES_T2"
+)
+
+missing_raw_vars <- setdiff(raw_vars, names(dat))
+
+if (length(missing_raw_vars) > 0) {
+  stop(
+    paste(
+      "These variables are missing from the dataset:",
+      paste(missing_raw_vars, collapse = ", ")
+    )
+  )
+}
+
+dat_med <- dat %>%
+  transmute(
+    # Experienced weight discrimination
+    ewd_w1 = EDS_bodyweight_MEAN_T2,
+    ewd_w2 = EDS_bodyweight_MEAN_T3,
+    ewd_w3 = EDS_bodyweight_MEAN_T4,
+
+    # Internalized weight bias
+    iwb_w1 = WBIS_M_MEAN_T2,
+    iwb_w2 = WBIS_M_MEAN_T3,
+    iwb_w3 = WBIS_M_MEAN_T4,
+
+    # Poorer psychological quality of life
+    # Higher scores = poorer psychological quality of life
+    poor_qol_w1 = AQoL_MSD_TOTAL_T2,
+    poor_qol_w2 = AQoL_MSD_TOTAL_T3,
+    poor_qol_w3 = AQoL_MSD_TOTAL_T4,
+
+    # BMI
+    bmi_w1 = BMI_T2,
+    bmi_w2 = BMI_T3,
+    bmi_w3 = BMI_T4,
+
+    # Covariates
+    age_w1 = Age_T2,
+    ses_w1 = SES_T2
+  )
+```
+
+
+```{r}
+# ----------------------------
+# 2. Missing data
+# ----------------------------
+
+focal_vars <- c(
+  "ewd_w1", "ewd_w2", "ewd_w3",
+  "iwb_w1", "iwb_w2", "iwb_w3",
+  "poor_qol_w1", "poor_qol_w2", "poor_qol_w3"
+)
+
+covariates <- c(
+  "age_w1",
+  "ses_w1",
+  "bmi_w1"
+)
+
+model_vars <- c(focal_vars, covariates)
+
+# Missingness table
+missing_table <- tibble(
+  variable = model_vars,
+  n_missing = map_int(dat_med[model_vars], ~ sum(is.na(.x))),
+  n_observed = map_int(dat_med[model_vars], ~ sum(!is.na(.x))),
+  pct_missing = round(map_dbl(dat_med[model_vars], ~ mean(is.na(.x)) * 100), 2)
+)
+
+missing_table
+
+# Analytic sample:
+# Keep participants who have at least one non-missing focal variable
+# across the three waves.
+
+dat_med_analysis <- dat_med %>%
+  filter(
+    if_any(
+      all_of(focal_vars),
+      ~ !is.na(.)
+    )
+  )
+
+nrow(dat_med)
+nrow(dat_med_analysis)
+
+# Wave-level missingness / completeness
+wave_counts <- tibble(
+  wave = c("Wave 1", "Wave 2", "Wave 3"),
+
+  n_any_focal_observed = c(
+    sum(rowSums(!is.na(dat_med_analysis[c("ewd_w1", "iwb_w1", "poor_qol_w1")])) > 0),
+    sum(rowSums(!is.na(dat_med_analysis[c("ewd_w2", "iwb_w2", "poor_qol_w2")])) > 0),
+    sum(rowSums(!is.na(dat_med_analysis[c("ewd_w3", "iwb_w3", "poor_qol_w3")])) > 0)
+  ),
+
+  n_complete_focal = c(
+    sum(complete.cases(dat_med_analysis[c("ewd_w1", "iwb_w1", "poor_qol_w1")])),
+    sum(complete.cases(dat_med_analysis[c("ewd_w2", "iwb_w2", "poor_qol_w2")])),
+    sum(complete.cases(dat_med_analysis[c("ewd_w3", "iwb_w3", "poor_qol_w3")]))
+  )
+)
+
+wave_counts
+
+# Plot missingness
+p_missing <- missing_table %>%
+  mutate(variable = fct_reorder(variable, pct_missing)) %>%
+  ggplot(aes(x = variable, y = pct_missing)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Missing data by variable",
+    x = NULL,
+    y = "Missing values (%)"
+  ) +
+  theme_minimal(base_size = 13)
+
+p_missing
+
+ggsave(
+  filename = "figures/missing_data_plot.png",
+  plot = p_missing,
+  width = 8,
+  height = 5,
+  dpi = 300
+)
+```
+
+```{r}
+# ----------------------------
+# 3. Inspect the dataset
+# ----------------------------
+
+# Basic structure
+glimpse(dat_med_analysis)
+
+# Variable names
+names(dat_med_analysis)
+
+# Dataset dimensions
+dim(dat_med_analysis)
+
+# Summary statistics
+summary(dat_med_analysis)
+
+# Check variable classes
+map(dat_med_analysis, class)
+
+# Check observed ranges
+range_table <- dat_med_analysis %>%
+  summarise(
+    across(
+      all_of(model_vars),
+      list(
+        min = ~ min(.x, na.rm = TRUE),
+        max = ~ max(.x, na.rm = TRUE)
+      )
+    )
+  ) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = c("variable", ".value"),
+    names_pattern = "(.*)_(min|max)"
+  )
+
+range_table
+```
+
+```{r}
+# ----------------------------
+# 4. Descriptive analysis
+# ----------------------------
+
+desc_table <- dat_med_analysis %>%
+  dplyr::select(
+    ewd_w1, ewd_w2, ewd_w3,
+    iwb_w1, iwb_w2, iwb_w3,
+    poor_qol_w1, poor_qol_w2, poor_qol_w3,
+    bmi_w1, bmi_w2, bmi_w3
+  ) %>%
+  tidyr::pivot_longer(
+    cols = dplyr::everything(),
+    names_to = c("construct", "wave"),
+    names_pattern = "(.*)_w(\\d)",
+    values_to = "value"
+  ) %>%
+  dplyr::mutate(
+    construct = dplyr::recode(
+      construct,
+      ewd = "Experienced weight discrimination",
+      iwb = "Internalized weight bias",
+      poor_qol = "Poorer psychological quality of life",
+      bmi = "BMI"
+    ),
+    wave = paste0("Wave ", wave)
+  ) %>%
+  dplyr::group_by(construct, wave) %>%
+  dplyr::summarise(
+    n = sum(!is.na(value)),
+    mean = round(mean(value, na.rm = TRUE), 2),
+    sd = round(sd(value, na.rm = TRUE), 2),
+    min = round(min(value, na.rm = TRUE), 2),
+    max = round(max(value, na.rm = TRUE), 2),
+    .groups = "drop"
+  )
+
+desc_table
+
+p_means <- desc_table %>%
+  dplyr::filter(construct != "BMI") %>%
+  ggplot2::ggplot(
+    ggplot2::aes(x = wave, y = mean, group = construct)
+  ) +
+  ggplot2::geom_line() +
+  ggplot2::geom_point(size = 2.5) +
+  ggplot2::facet_wrap(~ construct, scales = "free_y") +
+  ggplot2::labs(
+    title = "Descriptive values across waves",
+    subtitle = "Means were relatively stable across the three weight-stigma waves",
+    x = NULL,
+    y = "Mean"
+  ) +
+  ggplot2::theme_minimal(base_size = 13)
+
+p_means
+```
+
+```{r}
+# Correlation variables for mediation pathway
+corr_vars <- c(
+  "ewd_w1",
+  "iwb_w2",
+  "poor_qol_w3",
+  "iwb_w1",
+  "poor_qol_w1",
+  "age_w1",
+  "ses_w1",
+  "bmi_w1"
+)
+
+corr_data <- dat_med_analysis %>%
+  dplyr::select(dplyr::all_of(corr_vars))
+
+# Function for correlation with significance stars
+cor_with_stars <- function(data, vars) {
+  out <- matrix("", nrow = length(vars), ncol = length(vars))
+  rownames(out) <- vars
+  colnames(out) <- vars
+
+  for (i in seq_along(vars)) {
+    for (j in seq_along(vars)) {
+      x <- data[[vars[i]]]
+      y <- data[[vars[j]]]
+      keep <- complete.cases(x, y)
+
+      if (sum(keep) > 2) {
+        test <- cor.test(x[keep], y[keep])
+        r <- test$estimate
+        p <- test$p.value
+
+        stars <- case_when(
+          p < .001 ~ "***",
+          p < .01 ~ "**",
+          p < .05 ~ "*",
+          TRUE ~ ""
+        )
+
+        out[i, j] <- paste0(sprintf("%.2f", r), stars)
+      }
+    }
+  }
+
+  as.data.frame(out)
+}
+
+cor_table <- cor_with_stars(corr_data, corr_vars)
+
+cor_table
+
+# Correlation heatmap
+cor_mat <- cor(corr_data, use = "pairwise.complete.obs")
+
+cor_long <- as.data.frame(as.table(cor_mat)) %>%
+  rename(var1 = Var1, var2 = Var2, r = Freq)
+
+p_cor <- ggplot(cor_long, aes(x = var1, y = var2, fill = r)) +
+  geom_tile() +
+  geom_text(aes(label = sprintf("%.2f", r)), size = 3) +
+  scale_fill_gradient2(limits = c(-1, 1)) +
+  labs(
+    title = "Correlation matrix",
+    x = NULL,
+    y = NULL,
+    fill = "r"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+p_cor
+
+ggsave(
+  filename = "figures/correlation_heatmap.png",
+  plot = p_cor,
+  width = 8,
+  height = 7,
+  dpi = 300
+)
+```
+
+```{r}
+# ----------------------------
+# 5. Main covariate-adjusted mediation model
+# ----------------------------
+
+model_med_cov <- '
+  # Mediator path
+  iwb_w2 ~ a * ewd_w1 + iwb_w1 + age_w1 + ses_w1 + bmi_w1
+
+  # Outcome path
+  poor_qol_w3 ~ b * iwb_w2 + cprime * ewd_w1 + poor_qol_w1 + age_w1 + ses_w1 + bmi_w1
+
+  # Indirect, direct, and total effects
+  indirect := a * b
+  direct := cprime
+  total := cprime + (a * b)
+'
+
+fit_med_cov <- lavaan::sem(
+  model_med_cov,
+  data = dat_med_analysis,
+  missing = "fiml",
+  estimator = "MLR",
+  fixed.x = FALSE
+)
+
+summary(
+  fit_med_cov,
+  standardized = TRUE,
+  fit.measures = TRUE,
+  ci = TRUE
+)
+
+# Extract key effects
+main_results <- lavaan::parameterEstimates(
+  fit_med_cov,
+  standardized = TRUE,
+  ci = TRUE
+) %>%
+  dplyr::filter(
+    label %in% c("a", "b", "cprime") |
+      lhs %in% c("indirect", "direct", "total")
+  ) %>%
+  dplyr::select(
+    lhs, op, rhs, label,
+    est, se, z, pvalue,
+    ci.lower, ci.upper,
+    std.all
+  )
+
+main_results
+```
+
+```{r}
+# ----------------------------
+# 6A. Control for poor QoL at Wave 2
+# ----------------------------
+
+model_control_qol_w2 <- '
+  # Mediator path
+  iwb_w2 ~ a * ewd_w1 + iwb_w1 + age_w1 + ses_w1 + bmi_w1
+
+  # Outcome path with poor QoL W2 added
+  poor_qol_w3 ~ b * iwb_w2 + cprime * ewd_w1 + 
+                 poor_qol_w1 + poor_qol_w2 + 
+                 age_w1 + ses_w1 + bmi_w1
+
+  # Effects
+  indirect := a * b
+  direct := cprime
+  total := cprime + (a * b)
+'
+
+fit_control_qol_w2 <- lavaan::sem(
+  model_control_qol_w2,
+  data = dat_med_analysis,
+  missing = "fiml",
+  estimator = "MLR",
+  fixed.x = FALSE
+)
+
+summary(
+  fit_control_qol_w2,
+  standardized = TRUE,
+  fit.measures = TRUE,
+  ci = TRUE
+)
+```
+
+```{r}
+# ----------------------------
+# 6B. Control for experienced weight discrimination at Wave 2
+# ----------------------------
+
+model_control_ewd_w2 <- '
+  # Mediator path with EWD W2 added
+  iwb_w2 ~ a * ewd_w1 + ewd_w2 + 
+           iwb_w1 + age_w1 + ses_w1 + bmi_w1
+
+  # Outcome path with EWD W2 added
+  poor_qol_w3 ~ b * iwb_w2 + cprime * ewd_w1 + ewd_w2 + 
+                 poor_qol_w1 + age_w1 + ses_w1 + bmi_w1
+
+  # Effects
+  indirect := a * b
+  direct := cprime
+  total := cprime + (a * b)
+'
+
+fit_control_ewd_w2 <- lavaan::sem(
+  model_control_ewd_w2,
+  data = dat_med_analysis,
+  missing = "fiml",
+  estimator = "MLR",
+  fixed.x = FALSE
+)
+
+summary(
+  fit_control_ewd_w2,
+  standardized = TRUE,
+  fit.measures = TRUE,
+  ci = TRUE
+)
+```
+
+```{r}
+# ----------------------------
+# 6C. Reverse mediation
+# IWB W1 -> EWD W2 -> Poor QoL W3
+# ----------------------------
+
+model_reverse_med <- '
+  # Reverse mediator path
+  ewd_w2 ~ a * iwb_w1 + ewd_w1 + age_w1 + ses_w1 + bmi_w1
+
+  # Outcome path
+  poor_qol_w3 ~ b * ewd_w2 + cprime * iwb_w1 + 
+                 poor_qol_w1 + age_w1 + ses_w1 + bmi_w1
+
+  # Effects
+  indirect := a * b
+  direct := cprime
+  total := cprime + (a * b)
+'
+
+fit_reverse_med <- lavaan::sem(
+  model_reverse_med,
+  data = dat_med_analysis,
+  missing = "fiml",
+  estimator = "MLR",
+  fixed.x = FALSE
+)
+
+summary(
+  fit_reverse_med,
+  standardized = TRUE,
+  fit.measures = TRUE,
+  ci = TRUE
+)
+```
+
+```{r}
+# ----------------------------
+# 6E. Extract indirect effects from all sensitivity checks
+# ----------------------------
+
+extract_indirect <- function(fit, model_name) {
+  lavaan::parameterEstimates(
+    fit,
+    standardized = TRUE,
+    ci = TRUE
+  ) %>%
+    dplyr::filter(op == ":=") %>%
+    dplyr::mutate(model = model_name) %>%
+    dplyr::select(
+      model,
+      effect = lhs,
+      est,
+      se,
+      z,
+      pvalue,
+      ci.lower,
+      ci.upper,
+      std.all
+    )
+}
+
+sensitivity_summary <- dplyr::bind_rows(
+  extract_indirect(fit_med_cov, "Main mediation model"),
+  extract_indirect(fit_control_qol_w2, "Control for poor QoL W2"),
+  extract_indirect(fit_control_ewd_w2, "Control for EWD W2"),
+  extract_indirect(fit_reverse_med, "Reverse mediation"),
+)
+
+sensitivity_summary
+```
+
+```{r}
+# ----------------------------
+# 7A. Main mediation path diagram
+# ----------------------------
+
+pe <- parameterEstimates(
+  fit_med_cov,
+  standardized = TRUE,
+  ci = TRUE
+)
+
+a_row <- pe %>% filter(label == "a") %>% slice(1)
+b_row <- pe %>% filter(label == "b") %>% slice(1)
+c_row <- pe %>% filter(label == "cprime") %>% slice(1)
+ind_row <- pe %>% filter(lhs == "indirect") %>% slice(1)
+
+fmt_p <- function(p) {
+  ifelse(
+    p < .001,
+    "p < .001",
+    paste0("p = ", sub("^0", "", sprintf("%.3f", p)))
+  )
+}
+
+a_label <- paste0(
+  "a = ", sprintf("%.3f", a_row$est), "\n",
+  fmt_p(a_row$pvalue)
+)
+
+b_label <- paste0(
+  "b = ", sprintf("%.3f", b_row$est), "\n",
+  fmt_p(b_row$pvalue)
+)
+
+c_label <- paste0(
+  "c' = ", sprintf("%.3f", c_row$est), "\n",
+  fmt_p(c_row$pvalue)
+)
+
+ind_label <- paste0(
+  "Indirect effect = ", sprintf("%.3f", ind_row$est), "\n",
+  "95% CI [", sprintf("%.3f", ind_row$ci.lower), ", ",
+  sprintf("%.3f", ind_row$ci.upper), "]\n",
+  fmt_p(ind_row$pvalue)
+)
+
+nodes <- tibble(
+  name = c("X", "M", "Y", "Covariates", "Indirect"),
+  x = c(1.5, 5, 8.5, 5, 5),
+  y = c(2.3, 4.5, 2.3, 0.8, 5.8),
+  label = c(
+    "Experienced weight\ndiscrimination\nWave 1",
+    "Internalized\nweight bias\nWave 2",
+    "Poorer psychological\nquality of life\nWave 3",
+    "Covariates:\nIWB W1, poor QoL W1,\nage, SES, BMI",
+    ind_label
+  )
+)
+
+p_mediation <- ggplot() +
+  xlim(0, 10) +
+  ylim(0, 6.5) +
+
+  # arrows
+  geom_segment(
+    aes(x = 2.5, y = 2.7, xend = 4.1, yend = 4.2),
+    arrow = arrow(length = unit(0.25, "cm")),
+    linewidth = 0.8
+  ) +
+  geom_segment(
+    aes(x = 5.9, y = 4.2, xend = 7.5, yend = 2.7),
+    arrow = arrow(length = unit(0.25, "cm")),
+    linewidth = 0.8
+  ) +
+  geom_segment(
+    aes(x = 2.5, y = 2.3, xend = 7.5, yend = 2.3),
+    arrow = arrow(length = unit(0.25, "cm")),
+    linewidth = 0.8
+  ) +
+
+  # path labels
+  annotate("text", x = 3.2, y = 3.65, label = a_label, size = 4.5) +
+  annotate("text", x = 6.8, y = 3.65, label = b_label, size = 4.5) +
+  annotate("text", x = 5, y = 1.85, label = c_label, size = 4.5) +
+
+  # nodes
+  geom_label(
+    data = nodes,
+    aes(x = x, y = y, label = label),
+    size = 4.2,
+    label.size = 0.4,
+    label.padding = unit(0.45, "lines"),
+    fontface = "bold"
+  ) +
+
+  labs(
+    title = "Main covariate-adjusted mediation model",
+    subtitle = "Unstandardized coefficients shown for the model pathways"
+  ) +
+  theme_void(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", size = 20),
+    plot.subtitle = element_text(size = 13)
+  )
+
+p_mediation
+
+ggsave(
+  filename = "figures/main_mediation_diagram.png",
+  plot = p_mediation,
+  width = 12,
+  height = 7,
+  dpi = 300
+)
+```
+
+```{r}
+# ----------------------------
+# 7B. Standardized estimate dot plot
+# ----------------------------
+
+std_sol <- standardizedSolution(
+  fit_med_cov,
+  ci = TRUE,
+  remove.def = FALSE
+)
+
+std_paths <- std_sol %>%
+  filter(label %in% c("a", "b", "cprime")) %>%
+  mutate(
+    term = case_when(
+      label == "a" ~ "a: EWD W1 → IWB W2",
+      label == "b" ~ "b: IWB W2 → Poor QoL W3",
+      label == "cprime" ~ "c': EWD W1 → Poor QoL W3"
+    )
+  )
+
+std_effects <- std_sol %>%
+  filter(op == ":=", lhs %in% c("indirect", "direct", "total")) %>%
+  mutate(
+    term = case_when(
+      lhs == "indirect" ~ "Indirect effect",
+      lhs == "direct" ~ "Direct effect",
+      lhs == "total" ~ "Total effect"
+    )
+  )
+
+std_plot_df <- bind_rows(std_paths, std_effects) %>%
+  mutate(
+    term = factor(
+      term,
+      levels = c(
+        "a: EWD W1 → IWB W2",
+        "b: IWB W2 → Poor QoL W3",
+        "c': EWD W1 → Poor QoL W3",
+        "Indirect effect",
+        "Direct effect",
+        "Total effect"
+      )
+    ),
+    stars = case_when(
+      pvalue < .001 ~ "***",
+      pvalue < .01 ~ "**",
+      pvalue < .05 ~ "*",
+      TRUE ~ ""
+    )
+  )
+
+p_std <- ggplot(
+  std_plot_df,
+  aes(x = est.std, y = fct_rev(term))
+) +
+  geom_vline(xintercept = 0, linewidth = 0.6) +
+  geom_errorbarh(
+    aes(xmin = ci.lower, xmax = ci.upper),
+    height = 0.15,
+    linewidth = 0.7
+  ) +
+  geom_point(size = 3) +
+  geom_text(
+    aes(label = stars),
+    nudge_y = 0.25,
+    size = 5
+  ) +
+  labs(
+    title = "Standardized estimates clarify relative effect sizes",
+    subtitle = "Figure shows standardized estimates with approximate 95% CIs",
+    x = "Standardized estimate",
+    y = NULL,
+    caption = "* p < .05, ** p < .01, *** p < .001. Error bars represent 95% confidence intervals."
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 18),
+    axis.text.y = element_text(size = 11)
+  )
+
+p_std
+
+ggsave(
+  filename = "figures/standardized_estimate_dotplot.png",
+  plot = p_std,
+  width = 10,
+  height = 6,
+  dpi = 300
+)
+```
+
+```{r}
+# ----------------------------
+# 7C. Sensitivity check plot
+# ----------------------------
+
+sens_plot_df <- sensitivity_summary %>%
+  filter(effect %in% c("indirect", "ind_ewd_iwb_qol")) %>%
+  mutate(
+    model = factor(
+      model,
+      levels = c(
+        "Main mediation model",
+        "Control for poor QoL W2",
+        "Control for EWD W2",
+        "Reverse mediation"
+      )
+    )
+  )
+
+p_sens <- ggplot(
+  sens_plot_df,
+  aes(x = est, y = fct_rev(model))
+) +
+  geom_vline(xintercept = 0, linewidth = 0.6) +
+  geom_errorbarh(
+    aes(xmin = ci.lower, xmax = ci.upper),
+    height = 0.15,
+    linewidth = 0.7
+  ) +
+  geom_point(size = 3) +
+  labs(
+    title = "Sensitivity checks for the indirect effect",
+    subtitle = "Indirect effect estimates across alternative model specifications",
+    x = "Indirect effect estimate",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold", size = 18)
+  )
+
+p_sens
+
+ggsave(
+  filename = "figures/sensitivity_check_plot.png",
+  plot = p_sens,
+  width = 10,
+  height = 5.5,
+  dpi = 300
+)
+```
